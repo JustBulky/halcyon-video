@@ -16,27 +16,18 @@ const isTauri = !!(window as any).__TAURI_INTERNALS__;
 function closeApp() { isTauri ? getCurrentWindow().close() : window.close(); }
 import {
   authenticateUser,
-  validateToken,
   Movie,
   JellyfinLibrary,
-  fetchFirstEpisodeOfSeries,
-  fetchSeriesEpisodes,
-  reportPlaybackStart,
-  reportPlaybackStopped,
-  reportPlaybackProgress,
-  buildHlsStreamUrl,
   isHevcPassThroughEnabled,
-  buildStaticStreamUrl,
   buildSubtitleTrackUrl,
   pickSubtitleDelivery,
-  isDirectPlaySafe,
-  fetchItemPlaybackInfo,
   MediaPlaybackInfo,
   MovieVersion,
   Episode,
   collectionTmdbIds,
   collectionSyncStats
 } from './jellyfin';
+import { activeProvider, activeProviderKind, sessionOf } from './providers/active-provider';
 import {
   fetchComingSoonMovies,
   fetchDiscoverMovies,
@@ -2503,7 +2494,7 @@ async function initializeStoreScene(preservePosterCache = false) {
       const token = localStorage.getItem('jellyfin_token');
       const userId = localStorage.getItem('jellyfin_userid');
       if (!jellyfinUrl || !token || !userId) return [];
-      return fetchSeriesEpisodes(jellyfinUrl, token, userId, movie.id);
+      return activeProvider().fetchSeriesEpisodes(jellyfinUrl, sessionOf(token, userId), movie.id);
     };
 
     // Canvas click on an already-selected slot: confirm selection directly,
@@ -2980,11 +2971,11 @@ async function wakeRefresh() {
   if (!url || !token) return;
   wakeRefreshInFlight = true;
   try {
-    // validateToken resolves false only on a definitive 401/403; a merely
+    // validateSession resolves false only on a definitive 401/403; a merely
     // unreachable/wedged server throws instead and lands in the catch below,
     // so a network blip can never trigger the logout teardown (issue #125).
-    if (await validateToken(url, token)) return; // still good — nothing to do
-    logToConsole('[System] Jellyfin token stale — returning to login screen.', 'system');
+    if (await activeProvider().validateSession(url, sessionOf(token, ''))) return; // still good — nothing to do
+    logToConsole('[System] Session token stale — returning to login screen.', 'system');
     expireSession('Session expired. Please log in again.');
   } catch {
     logToConsole('[System] Wake token check failed (will retry on next wake).', 'system');
@@ -3063,7 +3054,7 @@ export async function launchVideoPlayback(movie: Movie, overrideItemId?: string,
       const token = localStorage.getItem('jellyfin_token');
       const userId = localStorage.getItem('jellyfin_userid');
       const first = (jellyfinUrl && token && userId)
-        ? await fetchFirstEpisodeOfSeries(jellyfinUrl, token, userId, movie.id)
+        ? await activeProvider().fetchFirstEpisodeOfSeries(jellyfinUrl, sessionOf(token, userId), movie.id)
         : null;
       if (!first) {
         logToConsole(`[Video] Could not resolve an episode for "${movie.title}".`, 'video');
@@ -3085,10 +3076,10 @@ export async function launchVideoPlayback(movie: Movie, overrideItemId?: string,
   const token = localStorage.getItem('jellyfin_token');
   const userId = localStorage.getItem('jellyfin_userid');
 
-  // Without a Jellyfin endpoint there's nothing to stream into the webview —
+  // Without a server endpoint there's nothing to stream into the webview —
   // fall back to the external player on the original file.
   if (!jellyfinUrl || !token) {
-    logToConsole('[Video] No Jellyfin stream available; using external player.', 'video');
+    logToConsole('[Video] No server stream available; using external player.', 'video');
     await playExternally(localPath);
     return;
   }
@@ -3099,7 +3090,7 @@ export async function launchVideoPlayback(movie: Movie, overrideItemId?: string,
   if (movie.isSeries) {
     let episodes = storeScene?.getSeriesEpisodes(movie.id) ?? null;
     if (!episodes?.length && userId) {
-      episodes = await fetchSeriesEpisodes(jellyfinUrl, token, userId, movie.id);
+      episodes = await activeProvider().fetchSeriesEpisodes(jellyfinUrl, sessionOf(token, userId), movie.id);
     }
     seriesQueue = episodes?.length ? { seriesId: movie.id, episodes } : null;
   } else {
@@ -3183,7 +3174,9 @@ export async function launchVideoPlayback(movie: Movie, overrideItemId?: string,
 
   ui.isPlaybackActive = true;
 
-  const staticSrc = buildStaticStreamUrl(jellyfinUrl, token, playbackId, mediaSourceId);
+  const provider = activeProvider();
+  const session = sessionOf(token, userId ?? '');
+  const staticSrc = (await provider.resolvePlaybackSource(jellyfinUrl, session, playbackId, { kind: 'direct', mediaSourceId })).url;
 
   // Decide direct-play vs. HLS transcode from the item's real container/codecs
   // BEFORE playing: WebKitGTK silently drops audio tracks whose codec isn't in
@@ -3192,7 +3185,7 @@ export async function launchVideoPlayback(movie: Movie, overrideItemId?: string,
   // Movies carry this info from the catalog sync (Fields=MediaSources); a
   // series episode (overrideItemId) isn't in the catalog, so probe it here.
   const mediaInfo: MediaPlaybackInfo | undefined = overrideItemId
-    ? (userId ? await fetchItemPlaybackInfo(jellyfinUrl, token, userId, playbackId) : undefined)
+    ? (userId ? await provider.fetchItemPlaybackInfo?.(jellyfinUrl, session, playbackId) : undefined)
     : (version?.mediaPlaybackInfo ?? movie.mediaPlaybackInfo);
   // Codec hint for buildHlsStreamUrl: HEVC sources get hevc pass-through
   // (fMP4) when the webview can decode it; everything else stays on TS.
@@ -3247,24 +3240,37 @@ export async function launchVideoPlayback(movie: Movie, overrideItemId?: string,
   // draws itself — free, instantly switchable, and it leaves direct play
   // intact. Only bitmap subtitles (PGS/DVD/DVB) still have to be burned into
   // the picture, because there is no client renderer for them.
+  //
+  // buildSubtitleTrackUrl's shape is Jellyfin's own /Videos/.../Subtitles
+  // endpoint — Plex has no sidecar builder yet, so until it does, every Plex
+  // subtitle takes the burn-in path, even a text one Jellyfin would deliver
+  // as a free sidecar.
+  const isJellyfinActive = activeProviderKind() === 'jellyfin';
   const subtitleDelivery = pickSubtitleDelivery(streams, initialSubtitleIndex);
-  const subtitleTrackUrl = subtitleDelivery.kind === 'text'
+  const subtitleTrackUrl = subtitleDelivery.kind === 'text' && isJellyfinActive
     ? buildSubtitleTrackUrl(jellyfinUrl, token, playbackId, subtitleDelivery.streamIndex, mediaSourceId)
     : undefined;
-  const burnInSubtitleIndex = subtitleDelivery.kind === 'burn-in' ? subtitleDelivery.streamIndex : undefined;
+  const burnInSubtitleIndex =
+    subtitleDelivery.kind === 'burn-in' || (subtitleDelivery.kind === 'text' && !isJellyfinActive)
+      ? subtitleDelivery.streamIndex
+      : undefined;
 
   // Direct play can't switch audio tracks, and burned-in subtitles are encoded
   // server-side — either forces the HLS transcode path. Text subtitles no
   // longer do.
-  const directPlayable = isDirectPlaySafe(mediaInfo) && initialAudioIndex === undefined && burnInSubtitleIndex === undefined;
-  const hlsSrc = buildHlsStreamUrl(jellyfinUrl, token, playbackId, {
+  const directPlayable = provider.isDirectPlaySafe(mediaInfo) && initialAudioIndex === undefined && burnInSubtitleIndex === undefined;
+  const hlsSrc = (await provider.resolvePlaybackSource(jellyfinUrl, session, playbackId, {
+    kind: 'transcode',
     sourceVideoCodec,
     mediaSourceId,
     audioStreamIndex: initialAudioIndex,
     subtitleStreamIndex: burnInSubtitleIndex,
     startPositionTicks: resumeTicks || undefined,
-  });
-  const hevcCopy = isHevcPassThroughEnabled() && (sourceVideoCodec === 'hevc' || sourceVideoCodec === 'h265');
+  })).url;
+  // isHevcPassThroughEnabled is genuinely webview-capability, not provider-
+  // specific — but only Jellyfin's HLS builder actually requests hevc pass-
+  // through, so the summary only claims it there.
+  const hevcCopy = isJellyfinActive && isHevcPassThroughEnabled() && (sourceVideoCodec === 'hevc' || sourceVideoCodec === 'h265');
   const mediaInfoSummary =
     `container=${mediaInfo?.container ?? 'unknown'} video=${mediaInfo?.videoCodec ?? 'unknown'} ` +
     `audio=${mediaInfo?.audioCodecs?.length ? mediaInfo.audioCodecs.join(',') : 'unknown'}`;
@@ -3280,7 +3286,7 @@ export async function launchVideoPlayback(movie: Movie, overrideItemId?: string,
   // Fire-and-forget: awaiting here would sever the user-gesture chain before
   // video.play(), tripping autoplay policy. (It never rejects — errors are
   // caught and logged inside.)
-  void reportPlaybackStart(jellyfinUrl, token, playbackId);
+  void provider.reportPlaybackStart(jellyfinUrl, session, playbackId);
 
   // Yield GPU/CPU to the decoder (only if not hidden). Diegetic playback
   // keeps the renderer alive — the room IS the screen (ambient TVs are
@@ -3307,6 +3313,7 @@ export async function launchVideoPlayback(movie: Movie, overrideItemId?: string,
     // means "bitmap — only a burned-in re-encode can show this", and the
     // player falls back to rebuilding the stream.
     buildSubtitleTrack: (streamIndex) => {
+      if (!isJellyfinActive) return null; // burn-in only — see subtitleTrackUrl above
       const d = pickSubtitleDelivery(streams, streamIndex);
       return d.kind === 'text'
         ? buildSubtitleTrackUrl(jellyfinUrl, token, playbackId, d.streamIndex, mediaSourceId)
@@ -3319,10 +3326,11 @@ export async function launchVideoPlayback(movie: Movie, overrideItemId?: string,
     // to dismiss the controls doesn't dump the viewer at the storefront.
     // Couch playback (diegetic) just returns to the room, no confirm needed.
     confirmExit: !diegetic,
-    buildStream: (sel) => buildHlsStreamUrl(jellyfinUrl, token, playbackId, { ...sel, sourceVideoCodec, mediaSourceId }),
+    buildStream: async (sel) =>
+      (await provider.resolvePlaybackSource(jellyfinUrl, session, playbackId, { ...sel, kind: 'transcode', sourceVideoCodec, mediaSourceId })).url,
     log: (msg) => logToConsole(msg, 'video'),
     onProgress: (positionTicks, isPaused) => {
-      reportPlaybackProgress(jellyfinUrl, token, playbackId, positionTicks, isPaused);
+      provider.reportPlaybackProgress(jellyfinUrl, session, playbackId, { positionTicks, isPaused });
     },
     onClose: (positionTicks, endedNaturally) => {
       ui.isPlaybackActive = false;
@@ -3330,7 +3338,7 @@ export async function launchVideoPlayback(movie: Movie, overrideItemId?: string,
         // The WebGL context died while the movie played; the store behind the
         // player is a dead canvas. Report the stop, then take the reload we
         // deferred instead of "resuming" a frozen scene. Issue #70.
-        reportPlaybackStopped(jellyfinUrl, token, playbackId, positionTicks);
+        provider.reportPlaybackStopped(jellyfinUrl, session, playbackId, positionTicks);
         logToConsole('[System] Applying deferred context-loss reload...', 'system');
         setTimeout(() => location.reload(), 250);
         return;
@@ -3344,7 +3352,7 @@ export async function launchVideoPlayback(movie: Movie, overrideItemId?: string,
       // for STARTING a title, not for continuing one.
       const nextEp = markWatchedAndFindNext(movie, endedNaturally, seriesQueue, playbackId, () => storeScene?.restockSlottedFixtures());
       if (nextEp) {
-        reportPlaybackStopped(jellyfinUrl, token, playbackId, positionTicks);
+        provider.reportPlaybackStopped(jellyfinUrl, session, playbackId, positionTicks);
         logToConsole(`[Video] "${movie.title}" — up next: ${episodeLabel(nextEp)}.`, 'video');
         // Diegetic playback keeps the room on screen (the overlay is
         // transparent there), so only the fullscreen path bridges the gap.
@@ -3363,7 +3371,7 @@ export async function launchVideoPlayback(movie: Movie, overrideItemId?: string,
       // renderer/ambient state was never paused for diegetic playback.
       if (diegetic) {
         storeScene?.detachBackRoomVideo();
-        reportPlaybackStopped(jellyfinUrl, token, playbackId, positionTicks);
+        provider.reportPlaybackStopped(jellyfinUrl, session, playbackId, positionTicks);
         logToConsole(`[Video] Stopped "${movie.title}". Back on the couch.`, 'video');
         return;
       }
@@ -3373,7 +3381,7 @@ export async function launchVideoPlayback(movie: Movie, overrideItemId?: string,
       // so shelves can be picked right away.
       storeScene?.returnToEntrance();
       updateMovieHUD(storeScene?.getSelectedMovie() || null);
-      reportPlaybackStopped(jellyfinUrl, token, playbackId, positionTicks);
+      provider.reportPlaybackStopped(jellyfinUrl, session, playbackId, positionTicks);
       logToConsole(`[Video] Stopped "${movie.title}". Returned through the entrance.`, 'video');
     },
     onFatalError: () => {

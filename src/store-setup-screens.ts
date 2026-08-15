@@ -13,21 +13,28 @@
 export type SetupKey = 'up' | 'down' | 'left' | 'right' | 'ok' | 'back';
 
 export type SetupAction =
-  | 'connect'       // home: dial the typed address
-  | 'demo'          // stock the demo store instead
-  | 'retry'         // notice: retry the saved server now
-  | 'change-server' // notice: drop the saved server, back to a blank home
-  | 'open-store'    // libraries: choices made, sync + stock
-  | 'sign-in'       // manual-auth: authenticate the typed name/password
-  | 'back-home';    // manual-auth: abandon sign-in
+  | 'connect'           // home: dial the typed address (Jellyfin) or start Plex sign-in
+  | 'demo'              // stock the demo store instead
+  | 'retry'             // notice: retry the saved server now
+  | 'change-server'     // notice: drop the saved server, back to a blank home
+  | 'open-store'        // libraries: choices made, sync + stock
+  | 'sign-in'           // manual-auth: authenticate the typed name/password
+  | 'back-home'         // manual-auth / plex-pin / plex-servers: abandon sign-in
+  | 'pick-plex-server'; // plex-servers: OK on the highlighted server
 
-/** One provider row today; the list is the seam PLEX (#32) slots into. */
-export const SETUP_PROVIDERS = ['JELLYFIN'] as const;
+// #32: Plex slots in as a second DISTRIBUTOR row alongside Jellyfin.
+export const SETUP_PROVIDERS = ['JELLYFIN', 'PLEX'] as const;
 
 export interface SetupLibraryRow {
   id: string;
   name: string;
   carried: boolean;
+}
+
+export interface SetupPlexServerRow {
+  name: string;
+  uri: string;
+  local: boolean;
 }
 
 export type SetupHomeScreen = { kind: 'home'; row: number; provider: number; address: string; error?: string };
@@ -40,14 +47,24 @@ export type SetupScreen =
   | { kind: 'libraries'; rows: SetupLibraryRow[]; row: number; error?: string }
   | { kind: 'sync'; stage: string; pages: number }
   | { kind: 'arriving' }
-  | { kind: 'notice'; address: string; detail: string; row: number };
+  | { kind: 'notice'; address: string; detail: string; row: number }
+  // A system-browser tab was opened (or, failing that, the flow logged the
+  // link to the HTPC Operations Log — see browserOpened) so the user can
+  // approve this device at plex.tv — this screen just waits, counting down
+  // the PIN's server-side expiry.
+  | { kind: 'plex-pin'; secondsLeft: number; browserOpened: boolean }
+  | { kind: 'plex-servers'; servers: SetupPlexServerRow[]; row: number };
 
-export function initialHomeScreen(savedAddress?: string | null): SetupHomeScreen {
-  return { kind: 'home', row: 1, provider: 0, address: savedAddress || 'http://' };
+export function initialHomeScreen(savedAddress?: string | null, savedProvider?: string | null): SetupHomeScreen {
+  const idx = SETUP_PROVIDERS.indexOf((savedProvider ?? 'JELLYFIN') as (typeof SETUP_PROVIDERS)[number]);
+  return { kind: 'home', row: 1, provider: idx === -1 ? 0 : idx, address: savedAddress || 'http://' };
 }
 
 // Home rows: 0 DISTRIBUTOR / 1 SERVER ADDRESS / 2 CONNECT / 3 TRY A DEMO STORE
 const HOME_ROWS = 4;
+// Plex has no address to type — its cursor skips row 1 entirely, landing on
+// DISTRIBUTOR / CONNECT WITH PLEX / TRY A DEMO STORE.
+const HOME_ROWS_PLEX = [0, 2, 3] as const;
 // Manual-auth rows: 0 MEMBER NAME / 1 PASSWORD / 2 SIGN IN / 3 BACK
 const AUTH_ROWS = 4;
 // Notice rows: 0 RETRY NOW / 1 CHANGE SERVER / 2 TRY A DEMO STORE
@@ -76,13 +93,22 @@ export function setupScreenBackspace(s: SetupScreen): SetupScreen {
 export function setupScreenKey(s: SetupScreen, key: SetupKey): { state: SetupScreen; action?: SetupAction } {
   switch (s.kind) {
     case 'home': {
+      const isPlex = SETUP_PROVIDERS[s.provider] === 'PLEX';
       if (key === 'up' || key === 'down') {
+        if (isPlex) {
+          const order = HOME_ROWS_PLEX;
+          const i = order.indexOf(s.row as any);
+          const idx = ((i === -1 ? 0 : i) + (key === 'up' ? -1 : 1) + order.length) % order.length;
+          return { state: { ...s, row: order[idx] } };
+        }
         const row = (s.row + (key === 'up' ? -1 : 1) + HOME_ROWS) % HOME_ROWS;
         return { state: { ...s, row } };
       }
       if (key === 'ok') {
-        if (s.row === 0 || s.row === 1) return { state: { ...s, row: s.row + 1 } }; // BIOS-style: OK advances
+        if (s.row === 0) return { state: { ...s, row: isPlex ? 2 : 1 } }; // BIOS-style: OK advances
+        if (s.row === 1) return { state: { ...s, row: 2 } };
         if (s.row === 2) {
+          if (isPlex) return { state: s, action: 'connect' };
           const addr = s.address.trim();
           if (!addr || addr === 'http://' || addr === 'https://') {
             return { state: { ...s, row: 1, error: 'TYPE THE SERVER ADDRESS FIRST.' } };
@@ -91,7 +117,7 @@ export function setupScreenKey(s: SetupScreen, key: SetupKey): { state: SetupScr
         }
         return { state: s, action: 'demo' };
       }
-      // left/right on the DISTRIBUTOR row cycle providers (one today).
+      // left/right on the DISTRIBUTOR row cycle providers.
       if ((key === 'left' || key === 'right') && s.row === 0) {
         const n = SETUP_PROVIDERS.length;
         return { state: { ...s, provider: (s.provider + (key === 'left' ? -1 : 1) + n) % n } };
@@ -149,6 +175,23 @@ export function setupScreenKey(s: SetupScreen, key: SetupKey): { state: SetupScr
       }
       return { state: s };
     }
+    case 'plex-pin':
+      // A PIN can sit unclaimed for up to 30 minutes (plex.tv's own expiry) —
+      // unlike the brief in-flight screens above, that's long enough a user
+      // needs a way out if they back into this by mistake.
+      if (key === 'back') return { state: s, action: 'back-home' };
+      return { state: s };
+    case 'plex-servers': {
+      const total = s.servers.length;
+      if (total === 0) return { state: s };
+      if (key === 'up' || key === 'down') {
+        const row = (s.row + (key === 'up' ? -1 : 1) + total) % total;
+        return { state: { ...s, row } };
+      }
+      if (key === 'ok') return { state: s, action: 'pick-plex-server' };
+      if (key === 'back') return { state: s, action: 'back-home' };
+      return { state: s };
+    }
   }
 }
 
@@ -167,6 +210,7 @@ export function setupScreenLines(s: SetupScreen): { lines: string[]; cursorLine:
   switch (s.kind) {
     case 'home': {
       const provider = SETUP_PROVIDERS[s.provider];
+      const isPlex = provider === 'PLEX';
       // Short labels on purpose: the value column gets 25 of the 40 chars, so
       // a typical http://<lan-ip>:8096 shows whole instead of clipped.
       const addr = clipTail(s.address, s.row === 1 ? 24 : 25) + (s.row === 1 ? '_' : '');
@@ -177,8 +221,8 @@ export function setupScreenLines(s: SetupScreen): { lines: string[]; cursorLine:
         'DISTRIBUTOR TO SUPPLY THIS STORE.',
         '',
         sel(s.row === 0, `DISTRIBUTOR  ${provider}`),
-        sel(s.row === 1, `ADDRESS      ${addr}`),
-        sel(s.row === 2, 'CONNECT'),
+        isPlex ? 'SIGN IN AT PLEX.TV TO CONNECT.' : sel(s.row === 1, `ADDRESS      ${addr}`),
+        sel(s.row === 2, isPlex ? 'CONNECT WITH PLEX' : 'CONNECT'),
         sel(s.row === 3, 'TRY A DEMO STORE'),
       ];
       if (s.error) lines.push(s.error.slice(0, 40));
@@ -278,6 +322,47 @@ export function setupScreenLines(s: SetupScreen): { lines: string[]; cursorLine:
         'RETRYING QUIETLY IN THE BACKGROUND.',
       ];
       return { lines, cursorLine: 4 + s.row };
+    }
+    case 'plex-pin': {
+      const m = Math.floor(Math.max(0, s.secondsLeft) / 60);
+      const sec = Math.max(0, s.secondsLeft) % 60;
+      const countdown = `${m}:${String(sec).padStart(2, '0')}`;
+      return {
+        lines: s.browserOpened
+          ? [
+              'CONNECT WITH PLEX',
+              '',
+              'A BROWSER WINDOW SHOULD HAVE OPENED',
+              'TO APPROVE THIS DEVICE.',
+              '',
+              'APPROVE THE SIGN-IN, THEN RETURN',
+              'HERE.',
+              '',
+              `WAITING... ${countdown}`,
+              'BACK TO CANCEL',
+            ]
+          : [
+              'CONNECT WITH PLEX',
+              '',
+              'COULD NOT OPEN A BROWSER HERE.',
+              'CHECK THE OPERATIONS LOG BELOW FOR',
+              'THE SIGN-IN LINK, OPEN IT ELSEWHERE,',
+              'AND APPROVE THIS DEVICE.',
+              '',
+              `WAITING... ${countdown}`,
+              'BACK TO CANCEL',
+            ],
+        cursorLine: s.browserOpened ? 8 : 7,
+      };
+    }
+    case 'plex-servers': {
+      const lines = ['PICK YOUR PLEX SERVER', ''];
+      s.servers.forEach((server, i) => {
+        const tag = server.local ? '' : ' (REMOTE)';
+        lines.push(sel(i === s.row, `${server.name.toUpperCase().slice(0, 26)}${tag}`.slice(0, 38)));
+      });
+      const cursorLine = 2 + s.row;
+      return { lines, cursorLine };
     }
   }
 }

@@ -19,7 +19,17 @@ import {
 // Sign-in goes through the provider (GH #32). fetchPublicUsers stays direct:
 // it feeds the membership cards, which want an image tag rather than
 // AccountSummary's resolved URL — the multiUserPicker capability's own step.
-import { activeProvider } from './providers/active-provider';
+import { activeProvider, activeProviderKind, setActiveProviderKind } from './providers/active-provider';
+import {
+  fetchPlexLibraryList,
+  requestPlexPin,
+  buildPlexAuthUrl,
+  awaitPlexPinAuth,
+  fetchPlexServers,
+  type PlexPinRequest,
+  type PlexServerOption,
+} from './plex';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import {
   openMembershipCardPicker,
   isMembershipPickerOpen,
@@ -29,6 +39,7 @@ import { excludedLibraryIds, setLibraryCarried } from './library-settings';
 import {
   SetupScreen,
   SetupKey,
+  SETUP_PROVIDERS,
   initialHomeScreen,
   setupScreenKey,
   setupScreenChar,
@@ -76,6 +87,40 @@ let screen: SetupScreen = initialHomeScreen();
 // The authenticated connection carried between the member pick and the sync.
 let pendingUrl = '';
 let pendingSession: MembershipLoginSession | null = null;
+// Plex sign-in: the PIN-approval poll (abortable — see the plex-pin screen's
+// BACK TO CANCEL) and its countdown ticker, plus the discovered server list
+// carried between fetchPlexServers and the plex-servers pick.
+let plexPinAbort: AbortController | null = null;
+let plexPinTicker: ReturnType<typeof setInterval> | null = null;
+let pendingPlexServers: PlexServerOption[] = [];
+let pendingPlexToken = '';
+
+function stopPlexPinTicker(): void {
+  if (plexPinTicker) {
+    clearInterval(plexPinTicker);
+    plexPinTicker = null;
+  }
+}
+
+/** The current DISTRIBUTOR selection, in SETUP_PROVIDERS' display casing. */
+function savedProviderDisplay(): string {
+  return activeProviderKind().toUpperCase();
+}
+
+/** Names-only library listing for the checkbox screen — mirrors
+ *  MediaSourceProvider.fetchLibraries' full sync, but fast (no per-library
+ *  item fetch), which the interface doesn't have a lightweight variant of.
+ *  Kept as a local two-way dispatch rather than growing the interface again:
+ *  both fetchLibraryList (jellyfin.ts) and fetchPlexLibraryList (plex.ts)
+ *  already exist for exactly this. */
+async function fetchLibraryListForActiveProvider(
+  url: string,
+  session: MembershipLoginSession
+): Promise<{ id: string; name: string }[]> {
+  return activeProviderKind() === 'plex'
+    ? fetchPlexLibraryList(url, session.accessToken)
+    : fetchLibraryList(url, session.accessToken, session.userId);
+}
 
 export function initSetupFlow(d: SetupFlowDeps): void {
   deps = d;
@@ -121,7 +166,7 @@ function onTypedKey(e: KeyboardEvent): void {
 /** First-run entry: dock the camera and show NEW STORE SETUP. */
 export function openSetupTerminal(): void {
   if (!deps) return;
-  openWith(initialHomeScreen(localStorage.getItem('jellyfin_url')));
+  openWith(initialHomeScreen(localStorage.getItem('jellyfin_url'), savedProviderDisplay()));
   deps.log('[Setup] Opening day — NEW STORE SETUP is on the counter CRT.');
 }
 
@@ -162,6 +207,7 @@ export function closeSetupTerminal(opts?: { keepCamera?: boolean }): void {
 
 async function dial(address: string): Promise<void> {
   if (!deps) return;
+  setActiveProviderKind('jellyfin');
   const url = normalizeUrl(address.trim());
   // Remember the dialed server IMMEDIATELY, not at afterAuth(): both routes to
   // the CRT sign-in screen below (an empty card list, a refused one) skip
@@ -257,9 +303,9 @@ async function afterAuth(url: string, session: MembershipLoginSession): Promise<
   screen = { kind: 'dialing', address: url, step: 'PULLING THE CATALOG LIST...' };
   render();
   try {
-    const libs = await fetchLibraryList(url, session.accessToken, session.userId);
+    const libs = await fetchLibraryListForActiveProvider(url, session);
     if (libs.length === 0) {
-      screen = { ...initialHomeScreen(url), error: 'THE DISTRIBUTOR LISTS NO LIBRARIES.' };
+      screen = { ...initialHomeScreen(url, savedProviderDisplay()), error: 'THE DISTRIBUTOR LISTS NO LIBRARIES.' };
       render();
       return;
     }
@@ -272,7 +318,7 @@ async function afterAuth(url: string, session: MembershipLoginSession): Promise<
     render();
   } catch (e: any) {
     deps.log(`[Setup] Library list failed: ${e?.message ?? e}`);
-    screen = { ...initialHomeScreen(url), error: 'COULD NOT LIST LIBRARIES. RETRY.' };
+    screen = { ...initialHomeScreen(url, savedProviderDisplay()), error: 'COULD NOT LIST LIBRARIES. RETRY.' };
     render();
   }
 }
@@ -291,7 +337,7 @@ async function runSync(): Promise<void> {
     });
   } catch (e: any) {
     deps.log(`[Setup] Catalog sync failed: ${e?.message ?? e}`);
-    screen = { ...initialHomeScreen(url), error: 'CATALOG SYNC FAILED. TRY AGAIN.' };
+    screen = { ...initialHomeScreen(url, savedProviderDisplay()), error: 'CATALOG SYNC FAILED. TRY AGAIN.' };
     render();
     return;
   }
@@ -307,6 +353,134 @@ function runDemo(): void {
   deps.callbacks.tryDemo();
 }
 
+const plexHome = (error: string) => ({
+  ...initialHomeScreen(pendingUrl || localStorage.getItem('jellyfin_url'), 'PLEX'),
+  error,
+});
+
+/**
+ * CONNECT WITH PLEX: mint a PIN, open the system browser to approve it (with
+ * a console-logged link as the fallback for a plugin-less dev/browser run —
+ * same degrade candy-delivery.ts and romm.ts already use for openUrl), then
+ * wait for approval and list the account's servers. Every await below
+ * re-checks the controller in case BACK (setupTerminalInput's 'back-home')
+ * aborted it out from under this call while it was in flight.
+ */
+async function connectPlex(): Promise<void> {
+  if (!deps) return;
+  setActiveProviderKind('plex');
+  plexPinAbort?.abort();
+  const controller = new AbortController();
+  plexPinAbort = controller;
+  const live = () => !controller.signal.aborted;
+
+  let pin: PlexPinRequest;
+  try {
+    pin = await requestPlexPin();
+  } catch (e: any) {
+    if (!live()) return;
+    deps.log(`[Setup] Could not start Plex sign-in: ${e?.message ?? e}`);
+    screen = plexHome('COULD NOT REACH PLEX.TV. TRY AGAIN.');
+    render();
+    return;
+  }
+  if (!live()) return;
+
+  const authUrl = buildPlexAuthUrl(pin);
+  let browserOpened = true;
+  try {
+    await openUrl(authUrl);
+  } catch (e) {
+    browserOpened = false;
+    console.warn('[Setup] Could not open the system browser for Plex sign-in — open this link manually:', authUrl, e);
+    // openUrl only works inside the real Tauri app (it needs Tauri's runtime
+    // to hand off to the OS's default browser) — a plain browser tab always
+    // lands here. deps.log reaches the on-screen HTPC Operations Log panel,
+    // not just the DevTools console, so the link is visible without needing
+    // to open dev tools at all.
+    deps.log(`[Setup] Could not open a browser automatically. Open this link to approve Plex sign-in: ${authUrl}`);
+  }
+  if (!live()) return;
+
+  screen = { kind: 'plex-pin', secondsLeft: pin.expiresIn, browserOpened };
+  render();
+  stopPlexPinTicker();
+  plexPinTicker = setInterval(() => {
+    if (!live() || screen.kind !== 'plex-pin') {
+      stopPlexPinTicker();
+      return;
+    }
+    screen = { ...screen, secondsLeft: Math.max(0, screen.secondsLeft - 1) };
+    render();
+  }, 1000);
+
+  let token: string;
+  try {
+    token = await awaitPlexPinAuth(pin, { signal: controller.signal });
+  } catch (e: any) {
+    stopPlexPinTicker();
+    if (!live()) return;
+    deps.log(`[Setup] Plex sign-in failed: ${e?.message ?? e}`);
+    screen = plexHome('PLEX SIGN-IN FAILED OR TIMED OUT.');
+    render();
+    return;
+  }
+  stopPlexPinTicker();
+  if (!live()) return;
+
+  screen = { kind: 'dialing', address: 'plex.tv', step: 'FINDING YOUR PLEX SERVERS...' };
+  render();
+  let servers: PlexServerOption[];
+  try {
+    servers = await fetchPlexServers(token);
+  } catch (e: any) {
+    if (!live()) return;
+    deps.log(`[Setup] Could not list Plex servers: ${e?.message ?? e}`);
+    screen = plexHome('COULD NOT LIST YOUR PLEX SERVERS.');
+    render();
+    return;
+  }
+  if (!live()) return;
+
+  if (servers.length === 0) {
+    screen = plexHome('THIS PLEX ACCOUNT HAS NO SERVERS.');
+    render();
+    return;
+  }
+  if (servers.length === 1) {
+    await connectToPlexServer(servers[0], token);
+    return;
+  }
+  pendingPlexServers = servers;
+  pendingPlexToken = token;
+  screen = {
+    kind: 'plex-servers',
+    servers: servers.map((sv) => ({ name: sv.name, uri: sv.uri, local: sv.local })),
+    row: 0,
+  };
+  render();
+}
+
+async function connectToPlexServer(server: PlexServerOption, token: string): Promise<void> {
+  if (!deps) return;
+  deps.log(`[Setup] Connecting to Plex server "${server.name}"...`);
+  try {
+    const session = await activeProvider().authenticate(server.uri, { accountToken: token });
+    await afterAuth(server.uri, session);
+  } catch (e: any) {
+    deps.log(`[Setup] Plex server connect failed: ${e?.message ?? e}`);
+    screen = plexHome('COULD NOT CONNECT TO THAT SERVER.');
+    render();
+  }
+}
+
+async function pickPlexServer(): Promise<void> {
+  if (screen.kind !== 'plex-servers') return;
+  const server = pendingPlexServers[screen.row];
+  if (!server) return;
+  await connectToPlexServer(server, pendingPlexToken);
+}
+
 /** One remote/keyboard press while the setup terminal is up. */
 export async function setupTerminalInput(kind: SetupKey): Promise<void> {
   if (!deps?.ui.isSetupOpen || isMembershipPickerOpen()) return;
@@ -319,7 +493,9 @@ export async function setupTerminalInput(kind: SetupKey): Promise<void> {
   }
   switch (action) {
     case 'connect':
-      if (screen.kind === 'home') await dial(screen.address);
+      if (screen.kind !== 'home') return;
+      if (SETUP_PROVIDERS[screen.provider] === 'PLEX') await connectPlex();
+      else await dial(screen.address);
       return;
     case 'demo':
       runDemo();
@@ -327,8 +503,13 @@ export async function setupTerminalInput(kind: SetupKey): Promise<void> {
     case 'sign-in':
       await manualSignIn();
       return;
+    case 'pick-plex-server':
+      await pickPlexServer();
+      return;
     case 'back-home':
-      screen = initialHomeScreen(pendingUrl || localStorage.getItem('jellyfin_url'));
+      plexPinAbort?.abort();
+      stopPlexPinTicker();
+      screen = initialHomeScreen(pendingUrl || localStorage.getItem('jellyfin_url'), savedProviderDisplay());
       render();
       return;
     case 'open-store':
@@ -341,7 +522,7 @@ export async function setupTerminalInput(kind: SetupKey): Promise<void> {
       return;
     case 'change-server':
       deps.callbacks.changeServer();
-      screen = initialHomeScreen(localStorage.getItem('jellyfin_url'));
+      screen = initialHomeScreen(localStorage.getItem('jellyfin_url'), savedProviderDisplay());
       render();
       return;
   }

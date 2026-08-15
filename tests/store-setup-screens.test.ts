@@ -117,6 +117,57 @@ test('libraries: long lists window around the cursor and keep OPEN last', () => 
   assert.match(first.lines[first.cursorLine], /LIBRARY 0/);
 });
 
+test('home: left/right on the distributor row cycles Jellyfin/Plex', () => {
+  let s: SetupScreen = { ...initialHomeScreen(), row: 0 };
+  s = setupScreenKey(s, 'right').state;
+  assert.equal((s as any).provider, 1);
+  assert.match(lines(s)[5], /PLEX/);
+  s = setupScreenKey(s, 'right').state;
+  assert.equal((s as any).provider, 0); // wraps back to Jellyfin
+});
+
+test('home: Plex skips the address row and needs no typed address to connect', () => {
+  let s: SetupScreen = { ...initialHomeScreen(), row: 0, provider: 1 };
+  s = setupScreenKey(s, 'down').state; // should land on CONNECT (row 2), not ADDRESS (row 1)
+  assert.equal((s as any).row, 2);
+  assert.equal(setupScreenKey(s, 'ok').action, 'connect');
+  assert.ok(lines(s).includes('> CONNECT WITH PLEX'));
+  s = setupScreenKey(s, 'down').state;
+  assert.equal((s as any).row, 3); // TRY A DEMO STORE
+  s = setupScreenKey(s, 'down').state;
+  assert.equal((s as any).row, 0); // wraps past DISTRIBUTOR, never touching row 1
+});
+
+test('plex-pin: back cancels the wait; the countdown renders mm:ss', () => {
+  const s: SetupScreen = { kind: 'plex-pin', secondsLeft: 125, browserOpened: true };
+  assert.equal(setupScreenKey(s, 'back').action, 'back-home');
+  assert.match(lines(s).join('\n'), /WAITING\.\.\. 2:05/);
+});
+
+test('plex-pin: when the browser could not be opened, points at the operations log instead', () => {
+  const s: SetupScreen = { kind: 'plex-pin', secondsLeft: 60, browserOpened: false };
+  assert.match(lines(s).join('\n'), /OPERATIONS LOG/);
+  assert.doesNotMatch(lines(s).join('\n'), /BROWSER WINDOW SHOULD HAVE OPENED/);
+});
+
+test('plex-servers: up/down cycle rows, OK picks one, back cancels', () => {
+  let s: SetupScreen = {
+    kind: 'plex-servers',
+    servers: [
+      { name: 'Living Room', uri: 'http://10.0.0.5:32400', local: true },
+      { name: 'Away Server', uri: 'https://away.example.com:32400', local: false },
+    ],
+    row: 0,
+  };
+  assert.match(lines(s)[2], /LIVING ROOM/);
+  assert.doesNotMatch(lines(s)[2], /REMOTE/);
+  s = setupScreenKey(s, 'down').state;
+  assert.equal((s as any).row, 1);
+  assert.match(lines(s)[3], /AWAY SERVER \(REMOTE\)/);
+  assert.equal(setupScreenKey(s, 'ok').action, 'pick-plex-server');
+  assert.equal(setupScreenKey(s, 'back').action, 'back-home');
+});
+
 test('notice: rows emit retry / change-server / demo', () => {
   const base: SetupScreen = { kind: 'notice', address: 'http://tv:8096', detail: 'NO ANSWER', row: 0 };
   assert.equal(setupScreenKey(base, 'ok').action, 'retry');
@@ -135,6 +186,9 @@ test('every screen honors the 40-column CRT clip', () => {
     { kind: 'sync', stage: 'S'.repeat(80), pages: 12345 },
     { kind: 'arriving' },
     { kind: 'notice', address: long, detail: 'D'.repeat(80), row: 0 },
+    { ...initialHomeScreen(long), provider: 1, error: 'X'.repeat(60) },
+    { kind: 'plex-pin', secondsLeft: 1800, browserOpened: true },
+    { kind: 'plex-servers', servers: [{ name: 'N'.repeat(80), uri: long, local: false }], row: 0 },
   ];
   for (const s of screens) {
     for (const line of lines(s)) {
@@ -153,6 +207,9 @@ test('cursorLine always points at a real line', () => {
     { kind: 'sync', stage: 'SYNC', pages: 0 },
     { kind: 'arriving' },
     { kind: 'notice', address: 'http://tv', detail: 'NO ANSWER', row: 2 },
+    { ...initialHomeScreen(), provider: 1, row: 2 },
+    { kind: 'plex-pin', secondsLeft: 300, browserOpened: false },
+    { kind: 'plex-servers', servers: [{ name: 'A', uri: 'http://a', local: true }], row: 0 },
   ];
   for (const s of screens) {
     const { lines: ls, cursorLine } = setupScreenLines(s);

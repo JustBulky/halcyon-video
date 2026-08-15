@@ -907,7 +907,7 @@ const KNOWN_LIBS_KEY = 'bb_known_libraries';
  * every later boot (#41): an excluded library is absent from the synced
  * catalog by design, so the catalog alone can never list it again.
  */
-function rememberKnownLibraries(libs: ReadonlyArray<LibrarySummary>): void {
+export function rememberKnownLibraries(libs: ReadonlyArray<LibrarySummary>): void {
   if (typeof localStorage === 'undefined') return;
   try {
     localStorage.setItem(KNOWN_LIBS_KEY, JSON.stringify(libs.map((l) => ({ id: l.id, name: l.name }))));
