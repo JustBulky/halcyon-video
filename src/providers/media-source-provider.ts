@@ -318,12 +318,23 @@ export interface ArtworkRef {
 }
 
 export interface PlaybackRequestOptions {
+  /** `direct` hands back the raw file URL (or a path the local player opens
+   *  itself); `transcode` is the server-side re-encode/remux ladder. The
+   *  DECISION between them stays with the caller — it depends on the
+   *  webview's decoder, not on the server — defaulting to `direct` when
+   *  omitted. */
+  kind?: 'direct' | 'transcode';
   audioStreamIndex?: number;
   subtitleStreamIndex?: number;
   maxBitrate?: number;
   maxWidth?: number;
   startPositionTicks?: number;
   mediaSourceId?: string;
+  /** Lower-cased source video codec, when known — lets a backend that
+   *  supports stream-copy (Jellyfin: hevc pass-through when the webview can
+   *  decode it) request it instead of a full re-encode. A backend without
+   *  that path (Plex, today) ignores it. */
+  sourceVideoCodec?: string;
 }
 
 export interface PlaybackSource {
@@ -377,6 +388,17 @@ export interface MediaSourceProvider {
      *  fetched-and-hidden — a backend must not pay for shelves nobody sees. */
     opts?: { excludeLibraryIds?: ReadonlySet<string> }
   ): Promise<Library[]>;
+  /** On-demand container/codec probe for an item whose MediaPlaybackInfo isn't
+   *  already embedded (Jellyfin/Plex both need this for series episodes — a
+   *  series listing never carries per-episode media sources, only the bulk
+   *  movie sync does). Optional: a caller without an implementation falls back
+   *  to trusting Title.mediaPlaybackInfo / TitleVersion.mediaPlaybackInfo,
+   *  which is what makes this additive rather than a breaking interface change. */
+  fetchItemPlaybackInfo?(
+    server: string,
+    session: ProviderSession,
+    itemId: string
+  ): Promise<MediaPlaybackInfo | undefined>;
   fetchSeriesEpisodes(server: string, session: ProviderSession, seriesId: string): Promise<Episode[]>;
   fetchFirstEpisodeOfSeries(
     server: string,

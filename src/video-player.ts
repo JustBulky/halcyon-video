@@ -1,5 +1,19 @@
 import type Hls from 'hls.js';
-import { stopActiveEncoding, getLastHlsPlaySessionId, isStreamCopyUrl } from './jellyfin';
+import { stopActiveEncoding as stopJellyfinEncoding, getLastHlsPlaySessionId as getLastJellyfinSessionId, isStreamCopyUrl } from './jellyfin';
+import { stopPlexEncoding, getLastPlexSessionId } from './plex';
+import { activeProviderKind } from './providers/active-provider';
+
+// Which encode session is live and how to cancel it are genuinely per-provider
+// stateful trackers (unlike isStreamCopyUrl below, which sniffs the URL's own
+// query shape and is already correct for either provider: a Plex URL never
+// matches Jellyfin's hevc-copy signature, so it naturally reads as "not a
+// copy" — the same answer isPlexStreamCopyUrl gives directly).
+function getLastHlsPlaySessionId(): string | undefined {
+  return activeProviderKind() === 'plex' ? getLastPlexSessionId() : getLastJellyfinSessionId();
+}
+function stopActiveEncoding(sessionId: string, log?: (msg: string) => void): Promise<void> {
+  return activeProviderKind() === 'plex' ? stopPlexEncoding(sessionId, log) : stopJellyfinEncoding(sessionId, log);
+}
 
 let HlsMod: typeof import('hls.js').default | null = null;
 async function loadHls() {
@@ -123,7 +137,11 @@ export interface VideoPlayerOptions {
   /** Rebuild the HLS URL for a new track/quality selection. When provided,
    *  the quality/audio/subtitle picker button appears; the player reloads the
    *  returned URL at the current position. */
-  buildStream?: (sel: StreamSelection) => string;
+  // Async because it now routes through activeProvider().resolvePlaybackSource
+  // (GH #32) — synchronous for both current backends in practice (it's just
+  // URL construction), but the interface returns a Promise so a future
+  // backend that genuinely needs a round-trip isn't blocked.
+  buildStream?: (sel: StreamSelection) => Promise<string>;
   /** T23 diegetic mode: hide the fullscreen <video> surface and make the
    *  overlay transparent so only the control bars float over the 3D scene —
    *  the picture is presented elsewhere (the back room CRT samples this
@@ -1517,7 +1535,7 @@ export class VideoPlayer {
   // encode server-side at that segment (~1s), so the new tracks come up at the
   // current spot without StartTimeTicks (and its segment-rejection bug) and
   // without ever bouncing the picture back to 0:00.
-  private applyStreamSelection(): void {
+  private async applyStreamSelection(): Promise<void> {
     const build = this.opts?.buildStream;
     if (!this.opts || !build) return;
     const resumeAt = this.currentAbsoluteSeconds();
@@ -1546,7 +1564,7 @@ export class VideoPlayer {
       audioStreamIndex: this.audioIndex,
       subtitleStreamIndex: burnIn,
     };
-    const src = build(sel);
+    const src = await build(sel);
     // Adopt the new session id immediately: a second change before this stream
     // goes live must stop THIS job, not the one before it.
     this.currentPlaySessionId = getLastHlsPlaySessionId();

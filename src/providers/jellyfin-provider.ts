@@ -14,6 +14,7 @@ import {
   validateToken,
   fetchPublicUsers,
   fetchJellyfinLibrariesAndMovies,
+  fetchItemPlaybackInfo,
   fetchSeriesEpisodes,
   fetchFirstEpisodeOfSeries,
   reportPlaybackStart,
@@ -115,6 +116,14 @@ export class JellyfinProvider implements MediaSourceProvider {
     );
   }
 
+  async fetchItemPlaybackInfo(
+    server: string,
+    session: ProviderSession,
+    itemId: string
+  ): Promise<MediaPlaybackInfo | undefined> {
+    return fetchItemPlaybackInfo(server, session.accessToken, session.userId, itemId);
+  }
+
   async fetchSeriesEpisodes(
     server: string,
     session: ProviderSession,
@@ -148,7 +157,7 @@ export class JellyfinProvider implements MediaSourceProvider {
     server: string,
     session: ProviderSession,
     itemId: string,
-    opts?: PlaybackRequestOptions & { kind?: 'direct' | 'transcode' }
+    opts?: PlaybackRequestOptions
   ): Promise<PlaybackSource> {
     if (opts?.kind === 'transcode') {
       const url = buildHlsStreamUrl(server, session.accessToken, itemId, {
@@ -158,6 +167,7 @@ export class JellyfinProvider implements MediaSourceProvider {
         maxWidth: opts.maxWidth,
         startPositionTicks: opts.startPositionTicks,
         mediaSourceId: opts.mediaSourceId,
+        sourceVideoCodec: opts.sourceVideoCodec,
       });
       return { kind: 'transcode', url, sessionId: getLastHlsPlaySessionId() };
     }

@@ -35,6 +35,21 @@ export function activeProvider(): MediaSourceProvider {
   return cached;
 }
 
+/** Switch which backend this install talks to — the setup terminal's
+ *  DISTRIBUTOR pick, before any sign-in call. Persists the kind and drops the
+ *  cached instance so the NEXT activeProvider() call resolves the new one,
+ *  rather than callers poking PROVIDER_KIND_KEY + resetActiveProvider()
+ *  separately and risking the pair getting out of sync. */
+export function setActiveProviderKind(kind: string): void {
+  try {
+    localStorage.setItem(PROVIDER_KIND_KEY, kind);
+  } catch {
+    // Private-mode/locked storage: the switch just won't survive a reload —
+    // resetActiveProvider() below still makes it take for this session.
+  }
+  resetActiveProvider();
+}
+
 /** Drop the cached instance — for a backend switch, and for tests. */
 export function resetActiveProvider(): void {
   cached = null;
